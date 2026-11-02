@@ -438,25 +438,34 @@ SKILL_DIR="<absolute path to this skill's directory>"
 "$SKILL_DIR/scripts/start-preview.sh" --design-dir /abs/path
 ```
 
+Start the preview only after the artifact files exist. The gallery live-refreshes
+when files land, but opening a first page with zero options is not a deliverable.
+
 Prints JSON:
 
 ```json
-{"url":"http://localhost:PORT/","gallery":"http://localhost:PORT/","state":"/abs/path/.preview"}
+{"url":"http://localhost:PORT/","ready":true,"artifacts":1,"options":3,"views":3,"gallery":"http://localhost:PORT/","state":"/abs/path/.preview"}
 ```
 
 - Open the URL. If browser tooling is available (for example omp `browser.open`),
   verify rendering and console errors, check accessibility, and capture desktop and
   mobile screenshots before reporting.
 - The gallery groups options by artifact and renders them side by side at the same
-  viewport, so differences are visible at a glance. Each group links its `DESIGN.md`
-  and `system.html`.
+  viewport, so differences are visible at a glance. Each option links its
+  `DESIGN.md` and `system.html` when they exist; those documents are never counted
+  as options.
+- Thumbnails navigate in the same tab, so a click always works even inside embedded
+  browser panels. “Open ↗” and document links try a new tab and fall back to the same
+  tab when the host webview blocks `window.open`.
 - Direct file URLs serve one artifact full-screen.
-- Live reload on file changes.
+- Live reload on file changes. A version handshake makes a page that loaded before
+  the last write refresh itself, and reloads preserve scroll position.
 - Binds `127.0.0.1` by default, picks a free port, and exits after 30 minutes idle.
 
 Server contract:
 
-- `GET /` gallery; `GET /<path>` static file; `GET /__reload` live-reload stream.
+- `GET /` gallery; `GET /<path>` static file; `GET /__reload` live-reload stream;
+  `GET /__health` JSON readiness, build id, and artifact counts.
 - State and logs in `<design-dir>/.preview/`.
 - Path traversal is rejected; no directory outside the design workspace is served.
 - Zero runtime dependencies.

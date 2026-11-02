@@ -163,13 +163,20 @@ actions, reflow at 320 CSS pixels and 200% zoom, and support for
 The repo ships a zero-dependency Node preview server that serves a design workspace
 on localhost with live reload. The gallery groups options by artifact and renders
 them side by side at the same viewport so differences are visible at a glance. Each
-group links its `DESIGN.md` and `system.html`.
+option links its `DESIGN.md` and `system.html` when they exist; those documents are
+never shown as options.
+
+Thumbnails navigate in the same tab, so they work inside embedded browser panels.
+Secondary links (“Open ↗” and documents) try a new tab and fall back to the same tab
+when the host webview blocks `window.open`. A version handshake reloads pages that
+loaded before the last write, and reloads preserve scroll position.
 
 Server contract:
 
 - `GET /` gallery
 - `GET /<path>` static file with live-reload injection for HTML
 - `GET /__reload` server-sent events stream for live reload
+- `GET /__health` readiness, build id, and artifact counts
 - binds `127.0.0.1` by default, picks a free port, exits after 30 minutes idle
 - rejects path traversal; nothing outside the design workspace is served
 - state and logs live in `<design-dir>/.preview/`
@@ -181,6 +188,7 @@ Server contract:
 - `templates/system.html`: the catalog skeleton
 - `scripts/check-design.mjs`: the contract validator
 - `scripts/preview-server.mjs`: the preview server
+- `scripts/preview-server.test.mjs`: preview server tests
 - `scripts/start-preview.sh`: starts the server for a workspace
 - `scripts/stop-preview.sh`: stops the server, keeping the design files
 
@@ -208,6 +216,12 @@ Stop the preview:
 
 ```bash
 scripts/stop-preview.sh /abs/path
+```
+
+Run the preview server tests:
+
+```bash
+node --test scripts/preview-server.test.mjs
 ```
 
 ## Requirements

@@ -48,7 +48,18 @@ const MIME_TYPES = new Map(Object.entries({
   '.wasm': 'application/wasm'
 }));
 
-const RELOAD_SNIPPET = "<script>/* show-me-the-design live reload */(function(){var source=new EventSource('/__reload');source.addEventListener('reload',function(){location.reload();});})();</script>";
+function hashText(text) {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function computeBuildId() {
+  return hashText(snapshot());
+}
 
 function fail(message) {
   process.stderr.write(JSON.stringify({ error: message }) + '\n');
@@ -160,40 +171,154 @@ function collectHtmlFiles() {
   return files.sort();
 }
 
+const OPTION_SEGMENT = /^option(?:[-_.]|$)/i;
+const DOC_FILES = [
+  ['DESIGN.md', 'Design language'],
+  ['system.html', 'System catalog']
+];
+
+function isCardFile(relativePath) {
+  return path.posix.basename(relativePath).toLowerCase() !== 'system.html';
+}
+
+/**
+ * Splits a served HTML file into the artifact it belongs to and the option it
+ * represents. Handles every layout the skill has produced so far:
+ *
+ *   brandbar/option-a/index.html  -> artifact "brandbar", option "option-a"
+ *   option-a/home.html            -> artifact "",          option "option-a"
+ *   home/option-1.html            -> artifact "home",      option "option-1"
+ *   REVIEW.html                   -> artifact "",          option ""
+ */
+function splitArtifactPath(relativePath) {
+  const segments = relativePath.split('/');
+  const file = segments.pop();
+  const optionIndex = segments.findIndex((segment) => OPTION_SEGMENT.test(segment));
+  if (optionIndex !== -1) {
+    return {
+      artifact: segments.slice(0, optionIndex).join('/'),
+      option: segments.slice(optionIndex).join('/'),
+      optionDir: segments.slice(0, optionIndex + 1).join('/'),
+      file
+    };
+  }
+  const stem = file.replace(/\.html?$/i, '');
+  if (OPTION_SEGMENT.test(stem)) {
+    return {
+      artifact: segments.join('/'),
+      option: stem,
+      optionDir: segments.join('/'),
+      file
+    };
+  }
+  return {
+    artifact: segments.join('/'),
+    option: '',
+    optionDir: segments.join('/'),
+    file
+  };
+}
+
+function relativePathForEntry(entry) {
+  return entry.optionDir ? `${entry.optionDir}/${entry.file}` : entry.file;
+}
+
+function compareEntries(left, right) {
+  const byOption = left.option.localeCompare(right.option);
+  if (byOption !== 0) return byOption;
+  if (left.file === 'index.html' && right.file !== 'index.html') return -1;
+  if (right.file === 'index.html' && left.file !== 'index.html') return 1;
+  return left.file.localeCompare(right.file);
+}
+
+function labelForEntry(entry) {
+  if (!entry.option) return entry.file;
+  const stem = entry.file.replace(/\.html?$/i, '');
+  return stem === entry.option || entry.file === 'index.html'
+    ? entry.option
+    : `${entry.option} · ${stem}`;
+}
+
+function fileForEntry(entry) {
+  if (!entry.option) return '';
+  const stem = entry.file.replace(/\.html?$/i, '');
+  return stem === entry.option || entry.file === 'index.html' ? '' : entry.file;
+}
+
+function docHref(directory, name) {
+  return '/' + encodeRelPath(directory ? `${directory}/${name}` : name);
+}
+
+function renderDocs(directory, className = 'doc') {
+  return DOC_FILES
+    .filter(([name]) => fs.existsSync(path.join(DESIGN_DIR, directory, name)))
+    .map(([name, label]) => {
+      const text = className === 'card-doc'
+        ? (name === 'DESIGN.md' ? 'Design' : 'System')
+        : label;
+      return `<a class="${className}" href="${docHref(directory, name)}" target="_blank" rel="noopener" data-preview-link title="${escapeHtml(name)}">${text}</a>`;
+    })
+    .join('');
+}
+
+function collectGalleryModel() {
+  const groups = new Map();
+  for (const relativePath of collectHtmlFiles().filter(isCardFile)) {
+    const entry = splitArtifactPath(relativePath);
+    if (!groups.has(entry.artifact)) groups.set(entry.artifact, []);
+    groups.get(entry.artifact).push(entry);
+  }
+  for (const entries of groups.values()) entries.sort(compareEntries);
+  return new Map([...groups.entries()].sort(([a], [b]) => a.localeCompare(b)));
+}
+
+function artifactCounts(groups) {
+  let options = 0;
+  let views = 0;
+  for (const entries of groups.values()) {
+    views += entries.length;
+    options += new Set(entries.filter((entry) => entry.option).map((entry) => entry.option)).size;
+  }
+  return { artifacts: groups.size, options, views };
+}
+
 function renderGroup(group, entries) {
   const title = group === '' ? 'Root' : group;
-  const cards = entries.map((relativePath) => {
+  const optionNames = new Set(entries.filter((entry) => entry.option).map((entry) => entry.option));
+  const optionCount = optionNames.size || entries.length;
+  const count = optionCount === 1 ? '1 option' : `${optionCount} options`;
+  const views = entries.length > optionCount ? ` · ${entries.length} views` : '';
+
+  const cards = entries.map((entry) => {
+    const relativePath = relativePathForEntry(entry);
     const href = '/' + encodeRelPath(relativePath);
-    const name = path.posix.basename(relativePath);
+    const label = labelForEntry(entry);
+    const file = fileForEntry(entry);
+    const optionDocs = entry.optionDir && entry.optionDir !== entry.artifact
+      ? renderDocs(entry.optionDir, 'card-doc')
+      : '';
     return `<article class="card">
   <div class="card-head">
-    <span class="name" title="${escapeHtml(relativePath)}">${escapeHtml(name)}</span>
-    <a class="open" href="${href}" target="_blank" rel="noopener">Open ↗</a>
+    <div class="card-title">
+      <span class="name" title="${escapeHtml(relativePath)}">${escapeHtml(label)}</span>
+      ${file ? `<span class="file">${escapeHtml(file)}</span>` : ''}
+    </div>
+    <div class="card-actions">
+      ${optionDocs}
+      <a class="open" href="${href}" target="_blank" rel="noopener" data-preview-link>Open ↗</a>
+    </div>
   </div>
-  <a class="frame" href="${href}" target="_blank" rel="noopener" aria-label="Open ${escapeHtml(relativePath)}">
-    <iframe src="${href}" title="${escapeHtml(relativePath)}" loading="lazy"></iframe>
+  <a class="frame" href="${href}" aria-label="Open ${escapeHtml(label)} in this tab">
+    <iframe src="${href}" title="${escapeHtml(label)}" loading="lazy"></iframe>
   </a>
 </article>`;
   }).join('\n');
-  const count = entries.length === 1 ? '1 option' : `${entries.length} options`;
-
-  const groupDirectory = group === '' ? DESIGN_DIR : path.join(DESIGN_DIR, group);
-  const documents = [
-    ['DESIGN.md', 'Design language'],
-    ['system.html', 'System catalog']
-  ]
-    .filter(([name]) => fs.existsSync(path.join(groupDirectory, name)))
-    .map(([name, label]) => {
-      const relativePath = group === '' ? name : `${group}/${name}`;
-      return `<a class="doc" href="/${encodeRelPath(relativePath)}" target="_blank" rel="noopener">${label}</a>`;
-    })
-    .join('');
 
   return `<section class="group">
   <div class="group-head">
     <h2>${escapeHtml(title)}</h2>
-    <span class="count">${count}</span>
-    <span class="group-docs">${documents}</span>
+    <span class="count">${count}${views}</span>
+    <span class="group-docs">${renderDocs(group)}</span>
   </div>
   <div class="row">
 ${cards}
@@ -201,25 +326,17 @@ ${cards}
 </section>`;
 }
 
-function renderGallery() {
-  const files = collectHtmlFiles();
-  const groups = new Map();
-  for (const relativePath of files) {
-    const directory = path.posix.dirname(relativePath);
-    const key = directory === '.' ? '' : directory;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(relativePath);
-  }
-  const orderedGroups = [...groups.entries()].sort(([a], [b]) => a.localeCompare(b));
-  const groupsHtml = orderedGroups.length > 0
-    ? orderedGroups.map(([group, entries]) => renderGroup(group, entries)).join('\n')
+function renderGallery(buildId) {
+  const groups = collectGalleryModel();
+  const groupsHtml = groups.size > 0
+    ? [...groups.entries()].map(([group, entries]) => renderGroup(group, entries)).join('\n')
     : `<section class="empty">
   <h2>No HTML artifacts yet</h2>
   <p>Add files such as <code>home/option-a/index.html</code> or <code>button/option-a/index.html</code>.</p>
 </section>`;
   const documents = ['REFERENCES.md', 'DECISIONS.md', 'IMAGE-NOTES.md']
     .filter((name) => fs.existsSync(path.join(DESIGN_DIR, name)))
-    .map((name) => `<a class="doc" href="/${name}" target="_blank" rel="noopener">${name.replace(/\.md$/, '')}</a>`)
+    .map((name) => `<a class="doc" href="/${name}" target="_blank" rel="noopener" data-preview-link>${name.replace(/\.md$/, '')}</a>`)
     .join('');
 
   return `<!DOCTYPE html>
@@ -305,7 +422,7 @@ body {
 }
 .devices button:hover { color: var(--fg); }
 .devices button.active { background: var(--accent); color: #fff; }
-.devices button:focus-visible, .doc:focus-visible, .open:focus-visible, .frame:focus-visible {
+.devices button:focus-visible, .doc:focus-visible, .card-doc:focus-visible, .open:focus-visible, .frame:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -325,8 +442,13 @@ main { padding: 24px 20px 64px; }
   background: var(--surface);
   overflow: hidden;
 }
-.card-head { display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 8px 10px; border-bottom: 1px solid var(--line); }
-.name { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-head { display: flex; gap: 10px; align-items: center; justify-content: space-between; min-height: 44px; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+.card-title { display: flex; flex-direction: column; min-width: 0; }
+.card-actions { display: flex; gap: 2px; align-items: center; flex: none; }
+.name { font-size: 12px; font-weight: 500; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file { font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-doc { color: var(--muted); font-size: 11px; text-decoration: none; padding: 4px 6px; border-radius: 6px; white-space: nowrap; }
+.card-doc:hover { color: var(--fg); background: color-mix(in srgb, var(--fg) 6%, transparent); }
 .open { color: var(--accent); font-size: 12px; text-decoration: none; white-space: nowrap; }
 .frame {
   display: block;
@@ -358,7 +480,7 @@ code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: va
 }
 </style>
 </head>
-<body data-device="desktop">
+<body data-device="desktop" data-build="${escapeHtml(buildId)}">
 <header class="bar">
   <div class="brand">
     <span class="mark" aria-hidden="true"></span>
@@ -402,27 +524,114 @@ ${groupsHtml}
     });
   });
   sync();
+
+  function saveScroll() {
+    try {
+      sessionStorage.setItem('smtd-scroll:' + location.pathname, String(window.scrollY));
+    } catch (error) {
+      // Storage can be unavailable in private modes; reload still works.
+    }
+  }
+  var reloadTimer = 0;
+  function requestReload() {
+    if (reloadTimer) return;
+    reloadTimer = setTimeout(function () {
+      saveScroll();
+      location.reload();
+    }, 300);
+  }
+  try {
+    var scrollKey = 'smtd-scroll:' + location.pathname;
+    var storedScroll = sessionStorage.getItem(scrollKey);
+    if (storedScroll !== null) {
+      sessionStorage.removeItem(scrollKey);
+      window.addEventListener('load', function () {
+        window.scrollTo(0, Number(storedScroll) || 0);
+      });
+    }
+  } catch (error) {
+    // Ignore storage errors.
+  }
+
+  // Thumbnails navigate in this tab. Secondary links try a new tab and fall
+  // back to this tab when the host webview blocks window.open.
+  document.addEventListener('click', function (event) {
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    var node = event.target;
+    if (!node || !node.closest) return;
+    var link = node.closest('a[data-preview-link]');
+    if (!link || link.target !== '_blank') return;
+    event.preventDefault();
+    var opened = null;
+    try {
+      opened = window.open(link.href, '_blank');
+    } catch (error) {
+      opened = null;
+    }
+    if (opened) {
+      try { opened.opener = null; } catch (error) { /* Ignore. */ }
+    } else {
+      window.location.assign(link.href);
+    }
+  });
+
   var source = new EventSource('/__reload');
-  source.addEventListener('reload', function () { location.reload(); });
+  source.addEventListener('hello', function (event) {
+    if (event.data && event.data !== body.dataset.build) requestReload();
+  });
+  source.addEventListener('reload', requestReload);
 })();
 </script>
 </body>
 </html>`;
 }
 
-function injectReload(html) {
-  if (html.includes('/__reload')) return html;
+function reloadSnippet(buildId) {
+  return "<script>/* show-me-the-design live reload */"
+    + `window.__SMTD_BUILD__=${JSON.stringify(buildId)};`
+    + "(function(){"
+    + "var reloadTimer=0;"
+    + "function saveScroll(){try{sessionStorage.setItem('smtd-scroll:'+location.pathname,String(window.scrollY));}catch(error){}}"
+    + "function requestReload(){if(reloadTimer)return;reloadTimer=setTimeout(function(){saveScroll();location.reload();},300);}"
+    + "try{var scrollKey='smtd-scroll:'+location.pathname;var storedScroll=sessionStorage.getItem(scrollKey);if(storedScroll!==null){sessionStorage.removeItem(scrollKey);window.addEventListener('load',function(){window.scrollTo(0,Number(storedScroll)||0);});}}catch(error){}"
+    + "var source=new EventSource('/__reload');"
+    + "source.addEventListener('hello',function(event){if(event.data&&event.data!==window.__SMTD_BUILD__)requestReload();});"
+    + "source.addEventListener('reload',requestReload);"
+    + "})();</script>";
+}
+
+function injectReload(html, buildId) {
+  if (html.includes('show-me-the-design live reload')) return html;
+  const snippet = reloadSnippet(buildId);
   const closingBodyIndex = html.toLowerCase().lastIndexOf('</body>');
   if (closingBodyIndex !== -1) {
-    return html.slice(0, closingBodyIndex) + RELOAD_SNIPPET + html.slice(closingBodyIndex);
+    return html.slice(0, closingBodyIndex) + snippet + html.slice(closingBodyIndex);
   }
-  return html + RELOAD_SNIPPET;
+  return html + snippet;
 }
 
 function serveGallery(response, request) {
-  const body = Buffer.from(injectReload(renderGallery()), 'utf8');
+  const body = Buffer.from(renderGallery(computeBuildId()), 'utf8');
   response.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
+    'Content-Length': body.length,
+    'Cache-Control': 'no-store'
+  });
+  response.end(request.method === 'HEAD' ? undefined : body);
+}
+
+function serveHealth(response, request) {
+  const counts = artifactCounts(collectGalleryModel());
+  const body = Buffer.from(JSON.stringify({
+    ok: true,
+    designDir: DESIGN_DIR,
+    pid: process.pid,
+    ready: counts.views > 0,
+    build: computeBuildId(),
+    ...counts
+  }) + '\n', 'utf8');
+  response.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': body.length,
     'Cache-Control': 'no-store'
   });
@@ -473,7 +682,7 @@ async function serveStatic(parsedUrl, request, response) {
     return sendText(response, 500, 'Read failed');
   }
   if (contentType.startsWith('text/html')) {
-    body = Buffer.from(injectReload(body.toString('utf8')), 'utf8');
+    body = Buffer.from(injectReload(body.toString('utf8'), computeBuildId()), 'utf8');
   }
 
   response.writeHead(200, {
@@ -492,6 +701,7 @@ function handleReloadStream(request, response) {
     'X-Accel-Buffering': 'no'
   });
   response.write('retry: 1000\n\n');
+  response.write(`event: hello\ndata: ${computeBuildId()}\n\n`);
   sseClients.add(response);
 
   const heartbeat = setInterval(() => {
@@ -599,6 +809,7 @@ function startWatching() {
 }
 
 function writePreviewInfo(port) {
+  const counts = artifactCounts(collectGalleryModel());
   const info = {
     type: 'preview-started',
     url: `http://${DISPLAY_HOST}:${port}/`,
@@ -608,9 +819,14 @@ function writePreviewInfo(port) {
     designDir: DESIGN_DIR,
     state: STATE_DIR,
     pid: process.pid,
+    ready: counts.views > 0,
+    ...counts,
     startedAt: new Date().toISOString()
   };
-  fs.writeFileSync(path.join(STATE_DIR, 'preview.json'), JSON.stringify(info, null, 2) + '\n');
+  const target = path.join(STATE_DIR, 'preview.json');
+  const temporary = `${target}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary, JSON.stringify(info, null, 2) + '\n');
+  fs.renameSync(temporary, target);
   process.stdout.write(JSON.stringify(info) + '\n');
 }
 
@@ -660,6 +876,9 @@ const server = http.createServer((request, response) => {
   }
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return sendText(response, 405, 'Method not allowed');
+  }
+  if (parsedUrl.pathname === '/__health') {
+    return serveHealth(response, request);
   }
   if (parsedUrl.pathname === '/') {
     return serveGallery(response, request);
