@@ -1,233 +1,194 @@
 # Show Me The Design
 
-A design skill for building, documenting, and reviewing frontend visual artifacts in
-the browser.
+A token-efficient, progressive-disclosure design skill for building, validating, and
+reviewing frontend visual artifacts in a local browser gallery.
 
 ## What it does
 
-Show Me The Design turns a design request into something you can see, click, and
-judge at a local URL. For every new visual request it produces two or three genuinely
-distinct options and shows them side by side so you can choose one, ask for another,
-or mix them.
+Show Me The Design turns a design request into runnable HTML/CSS/JS you can inspect
+and compare side by side at a local URL. It covers any artifact scale — a full page,
+section, component, single state, or screen flow — plus an analysis-only mode for
+screenshots, live URLs, and brands.
 
-It covers any artifact size: a full page, a section, a component, a single state, or
-a flow of screens. Each option is a complete runnable HTML document, never a
-description or a half-finished sketch.
+To keep token usage and turnaround time low without sacrificing design-system rigor,
+the skill uses a **two-stage workflow** and **deterministic code generation**:
 
-Every option also ships its design language: a `DESIGN.md` contract, a `tokens.css`
-mirror, and a `system.html` catalog that proves the tokens on real product surfaces.
-The skill can also run in analysis-only mode — analyzing a site, brand, or screenshot
-and producing the language document without opening a preview.
+1. **Stage 1 — Fast exploration (`draft`):** Produces 2 distinct directions by default
+   (3 when requested), each with a compact `DESIGN.md` (`stage: draft`) and a complete
+   runnable `index.html`. `scripts/sync-design.mjs` deterministically generates
+   `tokens.css` (1:1 parity) and `system.html` (live catalog) in milliseconds — zero
+   manual boilerplate and zero token drift.
+2. **Stage 2 — Full contract (`full`):** Only after you pick a direction (or in
+   analysis-only mode), the chosen option's `DESIGN.md` expands to the full design
+   language contract with all required sections (supporting Google Stitch's `omitted`
+   list and section aliases) and custom product surface specimens.
 
 ## Core principles
 
-- Options are alternatives, not cosmetic variants. They differ in layout, type,
-  density, tone, or signature, not only in accent color.
-- The design language is a deliverable. An artifact without `DESIGN.md` is unfinished.
-- Tokens are the only source of visual values. No raw color, type size, radius,
-  spacing, or shadow outside `tokens.css`.
-- Provenance is mandatory. Every language document states source, date, method, and
-  confidence.
-- Research comes first. The skill gathers current references from primary sources,
-  including WCAG 2.2 AA, the WAI-ARIA Authoring Practices Guide, MDN, the official docs
-  for the detected framework, and the Google Stitch DESIGN.md specification.
-- Accessibility is a constraint from the first line of markup, not a final pass.
-- Images, live sites, and existing products are evidence. They are analyzed before any
-  question is asked.
-- Analysis is not authorship. A third-party brand is interpreted, never cloned.
-- Build first, explain second. The deliverable is the artifact, not a description of
-  it.
-- App source is never modified without approval. Preview artifacts live in an
-  isolated workspace.
+- **Real alternatives, not cosmetic variants.** Options differ in layout, typography,
+  density, tone, or signature — not only accent color.
+- **Deterministic generation over LLM boilerplate.** `tokens.css` and base `system.html`
+  are compiled directly from `DESIGN.md` frontmatter via `scripts/sync-design.mjs`.
+- **Tokens only + automated WCAG 2.2 AA checks.** No raw color literals outside
+  `tokens.css`; `scripts/check-design.mjs` validates token parity, references, and
+  WCAG contrast ratios automatically.
+- **Progressive disclosure.** `SKILL.md` stays lean (~150 lines); specialized workflows
+  (`visual-evidence.md`, `design-contract.md`, `apply-to-project.md`,
+  `accessibility.md`) load on demand from `references/`.
+- **Preview never ships.** Preview workspaces live isolated under
+  `${SMTD_DESIGNS_DIR:-~/.smtd/designs}/`; application source is never modified without
+  explicit approval.
 
-## Option layout
+## Workspace layout
 
-```
+```text
 <workspace>/
-  REFERENCES.md          # sources, versions, dates
-  IMAGE-NOTES.md         # visual evidence and confidence
-  DECISIONS.md           # chosen option and the principle it protects
+  DECISIONS.md           # chosen option and the trade-off / principle it protects
+  REFERENCES.md          # created only when external research was needed
+  IMAGE-NOTES.md         # created only when visual evidence was provided
   <artifact>/
     option-a/
-      DESIGN.md          # thirteen-section language contract
-      tokens.css         # 1:1 mirror of the DESIGN.md frontmatter
-      components.css     # component CSS, token-only
-      system.html        # swatch/type/radius/spacing/elevation/components catalog
-      index.html         # the artifact itself
+      DESIGN.md          # stage: draft during exploration, stage: full after selection
+      tokens.css         # generated 1:1 from DESIGN.md by scripts/sync-design.mjs
+      system.html        # generated live catalog by scripts/sync-design.mjs
+      components.css     # optional component CSS, token-only
+      index.html         # the runnable artifact
     option-b/ ...
 ```
 
-## DESIGN.md
+## DESIGN.md & Token Mapping
 
-The contract follows the Google Stitch format, extended with the sections that keep a
-design usable in a real product:
+`DESIGN.md` follows the open-source [Google Stitch `DESIGN.md` format](https://github.com/google-labs-code/design.md)
+with extended product-readiness sections in `stage: full`.
 
-1. Overview
-2. Colors — Brand & Accent, Surface, Text, Semantic
-3. Typography — Family, Hierarchy, Principles, Font Substitutes
-4. Layout — Spacing System, Grid & Container, Whitespace Philosophy
-5. Elevation & Depth
-6. Shapes — Border Radius Scale, Imagery & Iconography Geometry
-7. Components — Buttons, Cards, Inputs, Navigation, Signature
-8. Do's and Don'ts
-9. Responsive Behavior — Breakpoints, Touch Targets, Collapsing, Image Behavior
-10. Motion
-11. Iteration Guide
-12. Known Gaps
-13. Agent Prompt Guide
-
-The section structure follows the Google Stitch DESIGN.md specification and the
-analyses published in
-[VoltAgent/awesome-design-md](https://github.com/VoltAgent/awesome-design-md). Only
-structure and reasoning conventions are reused; brand values never are.
-
-The frontmatter holds the tokens:
+`fonts:` lets typography roles inherit `{fonts.body}` automatically without repeating
+font stacks across every role:
 
 ```yaml
+---
 version: alpha
+stage: draft
 name: option-a
 artifact: page
 provenance:
   source: brief
-  captured_at: 2026-01-01
+  source_url: ""
+  captured_at: 2026-11-30
   method: brief
   confidence: high
-colors:      # canvas, canvas-soft, ink, body, mute, hairline, primary, ...
-typography:  # display-xl, body-md, caption, code, ...
-rounded:     # none, sm, md, lg, pill, full
-spacing:     # xxs, xs, sm, md, lg, xl, section
-shadows:     # hairline, sm, md, lg, modal
-components:  # button-primary, input, card, nav-bar, ...
+fonts:
+  display: '"Fraunces", Georgia, serif'
+  body: system-ui, -apple-system, "Segoe UI", sans-serif
+  mono: ui-monospace, SFMono-Regular, Menlo, monospace
+colors:
+  canvas: "#ffffff"
+  ink: "#161616"
+  body: "#3f3f3f"
+  primary: "#161616"
+  on-primary: "#ffffff"
+typography:
+  display-lg:
+    fontFamily: "{fonts.display}"
+    fontSize: 36px
+    fontWeight: 600
+    lineHeight: 42px
+  body-md:
+    fontSize: 16px
+    fontWeight: 400
+    lineHeight: 24px
+rounded:
+  md: 8px
+spacing:
+  lg: 24px
+---
 ```
 
-`DESIGN.md` and `tokens.css` map 1:1:
-
-| DESIGN.md | tokens.css |
+| `DESIGN.md` path | `tokens.css` variable |
 |---|---|
+| `fonts.body` | `--font-body` |
 | `colors.ink` | `--color-ink` |
 | `rounded.md` | `--radius-md` |
 | `spacing.lg` | `--space-lg` |
 | `shadows.sm` | `--shadow-sm` |
+| `motion.fast.duration` | `--motion-fast-duration` |
+| `typography.body-md.fontFamily` | `--type-body-md-family` |
 | `typography.body-md.fontSize` | `--type-body-md-size` |
+| `typography.body-md.fontWeight` | `--type-body-md-weight` |
 | `typography.body-md.lineHeight` | `--type-body-md-leading` |
+| `typography.body-md.letterSpacing` | `--type-body-md-tracking` |
 
-Prose refers to tokens as `{colors.ink}`. Every reference must resolve.
+## Scripts
 
-Start from [`templates/DESIGN.md`](templates/DESIGN.md) and
-[`templates/system.html`](templates/system.html).
+Zero runtime dependencies (Node.js 18+ and bash):
 
-## Validator
+### 1. Scaffold & Sync (`scripts/sync-design.mjs`)
 
-```bash
-scripts/check-design.mjs --design-dir /abs/path --pretty
-```
-
-Zero dependencies. It fails on:
-
-- unparseable frontmatter or missing provenance
-- unresolved `{token.ref}` references
-- missing required sections or an empty Known Gaps
-- token drift between `DESIGN.md` and `tokens.css`
-- missing `system.html`, its token link, or required specimens
-- raw color literals in any CSS outside `tokens.css` or in artifact markup
-- an option with no artifact page
-
-Warnings cover TODO markers, orphan tokens, a missing optional surfaces block, and
-explicit overrides. Use `--strict` to make warnings fatal.
-
-Exit code is `0` when the workspace is valid and `1` when it is not.
-
-## Analysis-only mode
-
-Point the skill at a URL, a brand, or a screenshot and it produces:
-
-- `DESIGN.md` with `artifact: analysis`, a real `provenance.method`, and a
-  `source_url`
-- `system.html` proving the extracted tokens
-- `REFERENCES.md` and `IMAGE-NOTES.md`
-- no preview server unless you ask for one
-
-The document is labeled an inspired interpretation, never an official
-specification. Known Gaps records what the evidence could not reveal.
-
-## Accessibility contract
-
-Every option must satisfy WCAG 2.2 AA before it is reported. This includes keyboard
-reachability and visible focus, correct names and states for controls, 4.5:1 contrast
-for body text, 24 by 24 CSS pixel targets with 44 by 44 preferred for primary touch
-actions, reflow at 320 CSS pixels and 200% zoom, and support for
-`prefers-reduced-motion`.
-
-## Preview server
-
-The repo ships a zero-dependency Node preview server that serves a design workspace
-on localhost with live reload. The gallery groups options by artifact and renders
-them side by side at the same viewport so differences are visible at a glance. Each
-option links its `DESIGN.md` and `system.html` when they exist; those documents are
-never shown as options.
-
-Thumbnails navigate in the same tab, so they work inside embedded browser panels.
-Secondary links (“Open ↗” and documents) try a new tab and fall back to the same tab
-when the host webview blocks `window.open`. A version handshake reloads pages that
-loaded before the last write, and reloads preserve scroll position.
-
-Server contract:
-
-- `GET /` gallery
-- `GET /<path>` static file with live-reload injection for HTML
-- `GET /__reload` server-sent events stream for live reload
-- `GET /__health` readiness, build id, and artifact counts
-- binds `127.0.0.1` by default, picks a free port, exits after 30 minutes idle
-- rejects path traversal; nothing outside the design workspace is served
-- state and logs live in `<design-dir>/.preview/`
-
-## Repository layout
-
-- `SKILL.md`: the full skill instructions for the agent
-- `templates/DESIGN.md`: the language contract skeleton
-- `templates/system.html`: the catalog skeleton
-- `scripts/check-design.mjs`: the contract validator
-- `scripts/preview-server.mjs`: the preview server
-- `scripts/preview-server.test.mjs`: preview server tests
-- `scripts/start-preview.sh`: starts the server for a workspace
-- `scripts/stop-preview.sh`: stops the server, keeping the design files
-
-## Usage
-
-Validate a workspace:
+Scaffold option folders with starter `DESIGN.md` files (real date pre-filled):
 
 ```bash
-scripts/check-design.mjs --design-dir /abs/path --pretty
+node scripts/sync-design.mjs init \
+  --design-dir /abs/path \
+  --artifact login \
+  --kind page \
+  --options a,b
 ```
 
-Start a preview:
+Compile `tokens.css` and `system.html` from every `DESIGN.md` in a workspace
+(preserves custom surface blocks wrapped in `<!-- @smtd-surfaces:start --> ... <!-- @smtd-surfaces:end -->`):
+
+```bash
+node scripts/sync-design.mjs --design-dir /abs/path
+```
+
+### 2. Validator (`scripts/check-design.mjs`)
+
+```bash
+node scripts/check-design.mjs --design-dir /abs/path [--mode auto|draft|full] [--pretty] [--strict]
+```
+
+Checks:
+- YAML frontmatter syntax (nested maps, inline/block arrays, `omitted`, block scalars) and real provenance
+- Resolved `{token.ref}` references across prose and frontmatter
+- **WCAG 2.2 AA contrast** on core semantic pairs (`ink`/`body`/`link`/`mute` on `canvas`, `on-primary` on `primary`, semantic `deep` on `soft`) and `components.*.textColor` on `backgroundColor`
+- 1:1 parity between `DESIGN.md` and `tokens.css`
+- Required sections per mode (`draft`: `Overview` + `Known Gaps`; `full`: 13 sections honoring Stitch `omitted` & aliases)
+- `system.html` token link, `var(--...)` usage, and required specimens
+- Zero raw color literals outside `tokens.css` (comment-aware; `@design-md-allow-color` logged as warning)
+
+Outputs compact single-line JSON by default (`--pretty` for human formatting). Exit
+code is `0` on pass, `1` on validation error, `2` on CLI error.
+
+### 3. Preview server (`scripts/preview-server.mjs`, `start-preview.sh`, `stop-preview.sh`)
 
 ```bash
 scripts/start-preview.sh --design-dir /abs/path
-```
-
-It prints JSON with the gallery URL, for example:
-
-```json
-{"url":"http://localhost:PORT/","gallery":"http://localhost:PORT/","state":"/abs/path/.preview"}
-```
-
-Stop the preview:
-
-```bash
 scripts/stop-preview.sh /abs/path
 ```
 
-Run the preview server tests:
+- `GET /` — side-by-side gallery grouped by artifact, with Desktop/Tablet/Mobile toggles
+- `GET /<path>` — static files with live-reload injection on standalone HTML views (suppressed in embedded gallery `?embed=1` iframes to prevent browser HTTP/1.1 SSE connection exhaustion) and friendly browser rendering for `.md` docs (`?raw=1` for plain text)
+- `GET /__reload` — SSE live-reload stream with build-id handshake and scroll restoration
+- `GET /__health` — JSON readiness, build id, and artifact/option/view counts
+- Binds `127.0.0.1`, picks a free port, enforces `realpath` traversal protection, and auto-exits after 30 minutes idle
+
+## Repository layout
+
+- `SKILL.md` — concise skill entrypoint following the AgentSkills.io spec
+- `references/` — on-demand guides (`design-contract.md`, `visual-evidence.md`, `apply-to-project.md`, `accessibility.md`)
+- `assets/` — starter templates (`DESIGN.draft.md`, `DESIGN.full.md`)
+- `scripts/lib/design-core.mjs` — shared YAML parser, token mapper, and WCAG contrast engine
+- `scripts/sync-design.mjs` — deterministic `tokens.css` / `system.html` generator + workspace scaffold
+- `scripts/check-design.mjs` — contract and contrast validator
+- `scripts/check-design.test.mjs` — unit & integration tests for core, sync, and validator
+- `scripts/preview-server.mjs` — zero-dependency preview server
+- `scripts/preview-server.test.mjs` — preview server tests
+- `scripts/start-preview.sh` / `scripts/stop-preview.sh` — managed server lifecycle scripts
+
+## Running tests
 
 ```bash
-node --test scripts/preview-server.test.mjs
+node --test scripts/*.test.mjs
 ```
-
-## Requirements
-
-- Node.js (for the validator and the preview server)
-- bash (for the start and stop scripts)
 
 ## License
 

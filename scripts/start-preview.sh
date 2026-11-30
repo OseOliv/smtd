@@ -89,31 +89,59 @@ is_managed_pid() {
   [[ "$args" == *"preview-server.mjs"* && "$args" == *"$DESIGN_DIR"* ]]
 }
 
-preview_health_url() {
+# Single Node invocation to probe an existing preview.json or wait up to timeoutMs
+# for a newly started server PID to write preview.json and pass /__health.
+wait_for_health() {
+  local preview_file="$1"
+  local server_pid="${2:-0}"
+  local timeout_ms="${3:-1500}"
   node -e '
     const fs = require("node:fs");
-    try {
-      const info = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-      if (typeof info.url !== "string" || info.url.length === 0) process.exit(1);
-      process.stdout.write(info.url.replace(/\/+$/, "") + "/__health");
-    } catch {
-      process.exit(1);
-    }
-  ' "$PREVIEW_FILE" 2>/dev/null
-}
-
-probe_health() {
-  local url="$1"
-  [[ -n "$url" ]] || return 1
-  node -e '
     const http = require("node:http");
-    const request = http.get(process.argv[1], { timeout: 1500 }, (response) => {
-      response.resume();
-      process.exit(response.statusCode === 200 ? 0 : 1);
-    });
-    request.on("timeout", () => { request.destroy(); process.exit(1); });
-    request.on("error", () => process.exit(1));
-  ' "$url" 2>/dev/null
+
+    const previewFile = process.argv[1];
+    const pid = Number(process.argv[2] || 0);
+    const timeoutMs = Number(process.argv[3] || 1500);
+    const deadline = Date.now() + timeoutMs;
+
+    function pidAlive() {
+      if (!pid) return true;
+      try { process.kill(pid, 0); return true; } catch { return false; }
+    }
+
+    function probe(url) {
+      return new Promise((resolve) => {
+        const req = http.get(url, { timeout: 1000 }, (res) => {
+          res.resume();
+          resolve(res.statusCode === 200);
+        });
+        req.on("timeout", () => { req.destroy(); resolve(false); });
+        req.on("error", () => resolve(false));
+      });
+    }
+
+    (async () => {
+      while (Date.now() <= deadline) {
+        if (!pidAlive()) process.exit(2);
+        try {
+          const raw = fs.readFileSync(previewFile, "utf8");
+          const info = JSON.parse(raw);
+          if (typeof info.url === "string" && info.url.length > 0) {
+            const ok = await probe(info.url.replace(/\/+$/, "") + "/__health");
+            if (ok) {
+              process.stdout.write(raw);
+              process.exit(0);
+            }
+          }
+        } catch {
+          // Not written yet or malformed during startup.
+        }
+        if (timeoutMs <= 1500 && !pid) process.exit(1);
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      process.exit(1);
+    })();
+  ' "$preview_file" "$server_pid" "$timeout_ms" 2>/dev/null
 }
 
 # Reuse a server only when its PID still belongs to this workspace and the HTTP
@@ -121,9 +149,7 @@ probe_health() {
 if [[ -f "$PID_FILE" ]]; then
   existing_pid="$(cat "$PID_FILE" 2>/dev/null || true)"
   if is_managed_pid "$existing_pid" && [[ -f "$PREVIEW_FILE" ]]; then
-    existing_health="$(preview_health_url || true)"
-    if probe_health "$existing_health"; then
-      cat "$PREVIEW_FILE"
+    if wait_for_health "$PREVIEW_FILE" 0 1500; then
       exit 0
     fi
   fi
@@ -158,20 +184,17 @@ SERVER_PID=$!
 disown "$SERVER_PID" 2>/dev/null || true
 printf '%s\n' "$SERVER_PID" >"$PID_FILE"
 
-for _ in $(seq 1 100); do
-  if [[ -f "$PREVIEW_FILE" ]]; then
-    new_health="$(preview_health_url || true)"
-    if probe_health "$new_health"; then
-      cat "$PREVIEW_FILE"
-      exit 0
-    fi
-  fi
-  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-    printf '{"error":"Server exited during startup","log":"%s"}\n' "$LOG_FILE"
-    exit 1
-  fi
-  sleep 0.05
-done
+set +e
+wait_for_health "$PREVIEW_FILE" "$SERVER_PID" 5000
+status=$?
+set -e
 
-printf '{"error":"Server did not become healthy within 5 seconds","log":"%s"}\n' "$LOG_FILE"
-exit 1
+if [[ "$status" -eq 0 ]]; then
+  exit 0
+elif [[ "$status" -eq 2 ]]; then
+  printf '{"error":"Server exited during startup","log":"%s"}\n' "$LOG_FILE"
+  exit 1
+else
+  printf '{"error":"Server did not become healthy within 5 seconds","log":"%s"}\n' "$LOG_FILE"
+  exit 1
+fi

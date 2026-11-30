@@ -4,312 +4,102 @@
  *
  * Validates every DESIGN.md workspace under a design directory:
  *   - frontmatter parses and carries real provenance
- *   - every {token.ref} in the prose resolves
+ *   - every {token.ref} resolves
+ *   - WCAG 2.2 AA contrast passes on core and component color pairs
  *   - tokens.css mirrors DESIGN.md 1:1
  *   - no raw color literals outside tokens.css
- *   - required sections and Known Gaps are present
+ *   - required sections and Known Gaps are present (mode: draft | full | auto)
  *   - system.html exists, links tokens.css, and carries the required specimens
  *
- * Usage: check-design.mjs --design-dir <path> [--pretty] [--strict]
+ * Usage: check-design.mjs --design-dir <path> [--mode auto|draft|full] [--pretty] [--strict]
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
-
-const REQUIRED_SECTIONS = [
-  'Overview',
-  'Colors',
-  'Typography',
-  'Layout',
-  'Elevation & Depth',
-  'Shapes',
-  'Components',
-  "Do's and Don'ts",
-  'Responsive Behavior',
-  'Motion',
-  'Iteration Guide',
-  'Known Gaps',
-  'Agent Prompt Guide'
-];
-
-const ARTIFACT_KINDS = new Set(['page', 'section', 'component', 'state', 'flow', 'analysis']);
-const METHODS = new Set(['brief', 'visual-inference', 'css-extraction']);
-const CONFIDENCE = new Set(['high', 'medium', 'low']);
-
-const TYPE_PROP_SUFFIX = {
-  fontFamily: 'family',
-  fontSize: 'size',
-  fontWeight: 'weight',
-  lineHeight: 'leading',
-  letterSpacing: 'tracking'
-};
+import { fileURLToPath } from 'node:url';
+import {
+  ARTIFACT_KINDS,
+  CONFIDENCE,
+  DRAFT_REQUIRED_SECTIONS,
+  FULL_REQUIRED_SECTIONS,
+  METHODS,
+  STAGES,
+  bodyOffsetAfter,
+  collectStringValues,
+  evaluateContrast,
+  expectedVars,
+  getToken,
+  isPlainObject,
+  lineAt,
+  maskFences,
+  normalizeHeading,
+  normalizeValue,
+  parseFrontmatter,
+  refsIn,
+  walkDesignFiles
+} from './lib/design-core.mjs';
 
 const REQUIRED_SPECIMENS = ['swatches', 'type-ramp', 'radius', 'spacing', 'elevation', 'components'];
-const OPTIONAL_SPECIMENS = ['surfaces'];
-
-const SKIP_DIRS = new Set([
-  'node_modules',
-  '.git',
-  '.preview',
-  'dist',
-  'build',
-  'templates',
-  'scripts'
-]);
+const OPTIONAL_FULL_SPECIMENS = ['surfaces'];
+const NON_OMITTABLE_SECTIONS = new Set(['overview', 'known gaps']);
 
 const COLOR_LITERAL =
   /#[0-9a-fA-F]{3,8}\b|\brgba?\(|\bhsla?\(|\b(?:oklab|oklch|lab|lch|hwb)\(/;
 
 function fail(message) {
-  process.stderr.write(JSON.stringify({ error: message }) + '\n');
+  process.stderr.write(JSON.stringify({ type: 'design-check', ok: false, error: message }) + '\n');
   process.exit(2);
 }
 
 function parseArguments(argv) {
-  const options = { designDir: '', pretty: false, strict: false };
+  const options = { designDir: '', mode: 'auto', pretty: false, strict: false };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
     if (argument === '--design-dir') {
-      options.designDir = argv[index + 1] ?? '';
-      index += 1;
+      options.designDir = argv[++index] ?? '';
     } else if (argument.startsWith('--design-dir=')) {
       options.designDir = argument.slice('--design-dir='.length);
+    } else if (argument === '--mode') {
+      options.mode = argv[++index] ?? 'auto';
+    } else if (argument.startsWith('--mode=')) {
+      options.mode = argument.slice('--mode='.length);
     } else if (argument === '--pretty') {
       options.pretty = true;
     } else if (argument === '--strict') {
       options.strict = true;
     } else if (argument === '--help' || argument === '-h') {
-      process.stdout.write(
-        'Usage: check-design.mjs --design-dir <path> [--pretty] [--strict]\n'
-      );
+      process.stdout.write([
+        'Usage: check-design.mjs --design-dir <path> [--mode auto|draft|full] [--pretty] [--strict]',
+        '',
+        'Options:',
+        '  --design-dir PATH  Directory containing one or more DESIGN.md workspaces.',
+        '  --mode MODE        Validation level: auto (default), draft, or full.',
+        '                     auto uses frontmatter `stage` (defaulting to full).',
+        '  --pretty           Pretty-print JSON output (default is compact single-line JSON).',
+        '  --strict           Promote all warnings to errors.'
+      ].join('\n') + '\n');
       process.exit(0);
     } else {
       fail(`Unknown argument: ${argument}`);
     }
   }
   if (!options.designDir) fail('Missing --design-dir');
+  if (!['auto', 'draft', 'full'].includes(options.mode)) {
+    fail(`Invalid --mode "${options.mode}". Expected: auto, draft, full`);
+  }
   return options;
 }
 
-function normalizeHeading(value) {
-  return String(value)
-    .toLowerCase()
-    .replace(/[\u2018\u2019']/g, '')
-    .replace(/[\u201c\u201d]/g, '"')
-    .replace(/^\s*\d+[.)]\s*/, '')
-    .replace(/[.:]\s*$/, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-function normalizeValue(raw) {
-  let value = String(raw).trim().replace(/\s+/g, ' ');
-  value = value.replace(/#([0-9a-fA-F]{3,8})\b/g, (_, hex) => `#${expandHex(hex).toLowerCase()}`);
-  value = value.replace(/\s*,\s*/g, ', ');
-  return value;
-}
-
-function expandHex(hex) {
-  if (hex.length === 3 || hex.length === 4) {
-    return hex.split('').map((character) => character + character).join('');
-  }
-  return hex;
-}
-
-function lineAt(text, index) {
-  let line = 1;
-  for (let cursor = 0; cursor < index && cursor < text.length; cursor += 1) {
-    if (text[cursor] === '\n') line += 1;
-  }
-  return line;
-}
-
-function maskFences(text) {
-  return text.replace(/```[\s\S]*?```/g, (block) => block.replace(/[^\n]/g, ' '));
-}
-
-function stripInlineComment(value) {
-  if (value.startsWith('"') || value.startsWith("'")) {
-    const quote = value[0];
-    const closing = value.lastIndexOf(quote);
-    if (closing > 0) {
-      const rest = value.slice(closing + 1).trim();
-      if (rest === '' || rest.startsWith('#')) return value.slice(0, closing + 1);
-    }
-    return value;
-  }
-  const marker = value.indexOf(' #');
-  return marker === -1 ? value : value.slice(0, marker).trim();
-}
-
-function stripQuotes(value) {
-  if (value.length >= 2) {
-    const first = value[0];
-    const last = value[value.length - 1];
-    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-      return value.slice(1, -1);
-    }
-  }
-  return value;
-}
-
-function parseFrontmatter(text) {
-  const lines = text.split(/\r?\n/);
-  const errors = [];
-  if (lines[0]?.trim() !== '---') {
-    errors.push({ rule: 'frontmatter-missing', line: 1, message: 'DESIGN.md must start with a --- frontmatter block.' });
-    return { data: {}, end: -1, errors };
-  }
-  let end = -1;
-  for (let index = 1; index < lines.length; index += 1) {
-    if (lines[index].trim() === '---') {
-      end = index;
-      break;
-    }
-  }
-  if (end === -1) {
-    errors.push({ rule: 'frontmatter-unclosed', line: 1, message: 'Frontmatter block is never closed with ---.' });
-    return { data: {}, end: -1, errors };
-  }
-
-  const root = {};
-  const stack = [{ indent: -1, node: root }];
-
-  for (let index = 1; index < end; index += 1) {
-    const raw = lines[index];
-    const line = index + 1;
-    const trimmed = raw.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    if (raw.includes('\t')) {
-      errors.push({ rule: 'frontmatter-tabs', line, message: 'Use spaces, not tabs, for indentation.' });
-      continue;
-    }
-    const indent = raw.match(/^\s*/)[0].length;
-    if (indent % 2 !== 0) {
-      errors.push({ rule: 'frontmatter-indent', line, message: `Indentation must be a multiple of 2 spaces (found ${indent}).` });
-      continue;
-    }
-    const match = trimmed.match(/^([A-Za-z0-9_.-]+):(?:\s*(.*))?$/);
-    if (!match) {
-      errors.push({ rule: 'frontmatter-syntax', line, message: `Cannot parse line: ${trimmed}` });
-      continue;
-    }
-    const key = match[1];
-    const value = (match[2] ?? '').trim();
-
-    while (stack.length > 1 && stack[stack.length - 1].indent >= indent) {
-      stack.pop();
-    }
-    const parent = stack[stack.length - 1].node;
-    if (Object.prototype.hasOwnProperty.call(parent, key)) {
-      errors.push({ rule: 'frontmatter-duplicate', line, message: `Duplicate key: ${key}` });
-      continue;
-    }
-
-    if (value === '') {
-      const node = {};
-      parent[key] = node;
-      stack.push({ indent, node });
-    } else {
-      parent[key] = stripQuotes(stripInlineComment(value));
-    }
-  }
-
-  return { data: root, end, errors };
-}
-
-function getToken(data, dottedPath) {
-  const segments = dottedPath.split('.');
-  let node = data;
-  for (const segment of segments) {
-    if (node === null || typeof node !== 'object' || !Object.prototype.hasOwnProperty.call(node, segment)) {
-      return { found: false };
-    }
-    node = node[segment];
-  }
-  return { found: true, value: node };
-}
-
-function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-function refsIn(text) {
-  const pattern = /\{([a-z][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)+)\}/g;
-  return [...String(text).matchAll(pattern)].map((match) => ({
-    tokenPath: match[1],
-    index: match.index
-  }));
-}
-
-function collectStringValues(value, prefix, out) {
-  if (typeof value === 'string') {
-    out.push({ path: prefix, value });
-  } else if (isPlainObject(value)) {
-    for (const [key, child] of Object.entries(value)) {
-      collectStringValues(child, `${prefix}.${key}`, out);
-    }
-  }
-}
-
-function walkDesignFiles(root) {
-  const files = [];
-  const walk = (directory) => {
-    let entries;
-    try {
-      entries = fs.readdirSync(directory, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (entry.name.startsWith('.')) continue;
-      const fullPath = path.join(directory, entry.name);
-      if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) walk(fullPath);
-      } else if (entry.isFile() && entry.name === 'DESIGN.md') {
-        files.push(fullPath);
-      }
-    }
-  };
-  walk(root);
-  return files.sort();
-}
-
-function expectedVars(data) {
-  const map = new Map();
-  const add = (name, tokenPath, value) => {
-    if (typeof value === 'string') map.set(name, { tokenPath, value });
-  };
-
-  for (const [key, value] of Object.entries(isPlainObject(data.colors) ? data.colors : {})) {
-    add(`--color-${key}`, `colors.${key}`, value);
-  }
-  for (const [key, value] of Object.entries(isPlainObject(data.rounded) ? data.rounded : {})) {
-    add(`--radius-${key}`, `rounded.${key}`, value);
-  }
-  for (const [key, value] of Object.entries(isPlainObject(data.spacing) ? data.spacing : {})) {
-    add(`--space-${key}`, `spacing.${key}`, value);
-  }
-  for (const [key, value] of Object.entries(isPlainObject(data.shadows) ? data.shadows : {})) {
-    add(`--shadow-${key}`, `shadows.${key}`, value);
-  }
-  for (const [role, props] of Object.entries(isPlainObject(data.typography) ? data.typography : {})) {
-    if (!isPlainObject(props)) continue;
-    for (const [prop, value] of Object.entries(props)) {
-      const suffix = TYPE_PROP_SUFFIX[prop];
-      if (!suffix) continue;
-      add(`--type-${role}-${suffix}`, `typography.${role}.${prop}`, value);
-    }
-  }
-
-  return map;
+function maskCssComments(cssText) {
+  return cssText.replace(/\/\*[\s\S]*?\*\//g, (comment) => comment.replace(/[^\n]/g, ' '));
 }
 
 function parseCssVars(text) {
+  const cleaned = maskCssComments(text);
   const map = new Map();
   const pattern = /--([a-zA-Z0-9_-]+)\s*:\s*([^;{}]+);/g;
   let match;
-  while ((match = pattern.exec(text)) !== null) {
+  while ((match = pattern.exec(cleaned)) !== null) {
     map.set(`--${match[1]}`, { value: match[2].trim(), index: match.index });
   }
   return map;
@@ -321,16 +111,25 @@ function hasOverrideNear(cssText, index) {
 }
 
 function scanCssColorLiterals(cssText, file, severity, errors, warnings) {
-  const withoutUrls = cssText.replace(/url\([^)]*\)/g, (match) => ' '.repeat(match.length));
+  const masked = maskCssComments(cssText).replace(/url\([^)]*\)/g, (match) => ' '.repeat(match.length));
+  const rawLines = cssText.split(/\r?\n/);
   const declaration = /(?:^|[;{}])\s*([a-zA-Z-]+)\s*:\s*([^;{}]+)/g;
   let match;
-  while ((match = declaration.exec(withoutUrls)) !== null) {
+  while ((match = declaration.exec(masked)) !== null) {
     const value = match[2];
     if (!COLOR_LITERAL.test(value)) continue;
     const index = match.index + match[0].indexOf(match[1]);
-    const line = lineAt(withoutUrls, index);
-    const sourceLine = cssText.split(/\r?\n/)[line - 1] ?? '';
-    if (/@design-md-allow-color/.test(sourceLine)) continue;
+    const line = lineAt(masked, index);
+    const sourceLine = rawLines[line - 1] ?? '';
+    if (/@design-md-allow-color/.test(sourceLine)) {
+      warnings.push({
+        file,
+        line,
+        rule: 'color-literal-allowed',
+        message: `Explicit @design-md-allow-color in "${match[1]}: ${value.trim()}".`
+      });
+      continue;
+    }
     const entry = {
       file,
       line,
@@ -342,21 +141,30 @@ function scanCssColorLiterals(cssText, file, severity, errors, warnings) {
 }
 
 function scanInlineStyles(html, file, severity, errors, warnings) {
+  const rawLines = html.split(/\r?\n/);
   const blocks = /<style[^>]*>([\s\S]*?)<\/style>/gi;
   let match;
   while ((match = blocks.exec(html)) !== null) {
     if (/data-catalog-chrome/.test(match[0])) continue;
     const contentOffset = match.index + match[0].indexOf(match[1]);
     const content = match[1];
-    const withoutUrls = content.replace(/url\([^)]*\)/g, (value) => ' '.repeat(value.length));
+    const masked = maskCssComments(content).replace(/url\([^)]*\)/g, (value) => ' '.repeat(value.length));
     const declaration = /(?:^|[;{}])\s*([a-zA-Z-]+)\s*:\s*([^;{}]+)/g;
     let rule;
-    while ((rule = declaration.exec(withoutUrls)) !== null) {
+    while ((rule = declaration.exec(masked)) !== null) {
       if (!COLOR_LITERAL.test(rule[2])) continue;
       const index = contentOffset + rule.index;
       const line = lineAt(html, index);
-      const sourceLine = html.split(/\r?\n/)[line - 1] ?? '';
-      if (/@design-md-allow-color/.test(sourceLine)) continue;
+      const sourceLine = rawLines[line - 1] ?? '';
+      if (/@design-md-allow-color/.test(sourceLine)) {
+        warnings.push({
+          file,
+          line,
+          rule: 'color-literal-allowed',
+          message: `Explicit @design-md-allow-color in "${rule[1]}: ${rule[2].trim()}".`
+        });
+        continue;
+      }
       const entry = {
         file,
         line,
@@ -367,12 +175,20 @@ function scanInlineStyles(html, file, severity, errors, warnings) {
     }
   }
 
-  const inline = /style\s*=\s*(["'])(.*?)\1/gis;
+  const inline = /(?<![a-zA-Z0-9_-])style\s*=\s*(["'])(.*?)\1/gis;
   while ((match = inline.exec(html)) !== null) {
     const value = match[2];
     if (!COLOR_LITERAL.test(value)) continue;
-    if (/@design-md-allow-color/.test(value)) continue;
     const line = lineAt(html, match.index);
+    if (/@design-md-allow-color/.test(value) || /@design-md-allow-color/.test(rawLines[line - 1] ?? '')) {
+      warnings.push({
+        file,
+        line,
+        rule: 'color-literal-allowed',
+        message: 'Explicit @design-md-allow-color in inline style.'
+      });
+      continue;
+    }
     const entry = {
       file,
       line,
@@ -383,27 +199,18 @@ function scanInlineStyles(html, file, severity, errors, warnings) {
   }
 }
 
-function bodyOffsetAfter(text, endLine) {
-  if (endLine < 0) return 0;
-  const lines = text.split(/\r?\n/);
-  let offset = 0;
-  for (let index = 0; index <= endLine; index += 1) {
-    offset += (lines[index] ?? '').length;
-    if (index < endLine) {
-      offset += text.startsWith('\r\n', offset) ? 2 : 1;
-    }
-  }
-  if (text.startsWith('\r\n', offset)) offset += 2;
-  else if (text[offset] === '\n') offset += 1;
-  return offset;
+function resolveMode(requestedMode, data, artifactValue) {
+  if (requestedMode === 'draft' || requestedMode === 'full') return requestedMode;
+  if (artifactValue === 'analysis') return 'full';
+  if (typeof data.stage === 'string' && STAGES.has(data.stage)) return data.stage;
+  return 'full';
 }
 
-function validateDesign(designPath, rootDir, errors, warnings) {
+export function validateDesign(designPath, rootDir, requestedMode, errors, warnings) {
   const directory = path.dirname(designPath);
   const relative = (file) => path.relative(rootDir, file) || file;
   const text = fs.readFileSync(designPath, 'utf8');
   const { data, end, errors: parseErrors } = parseFrontmatter(text);
-  const tokens = { count: 0 };
 
   for (const error of parseErrors) {
     errors.push({ file: relative(designPath), ...error });
@@ -438,6 +245,18 @@ function validateDesign(designPath, rootDir, errors, warnings) {
       message: `artifact must be one of: ${[...ARTIFACT_KINDS].join(', ')}`
     });
   }
+
+  if (data.stage !== undefined && !STAGES.has(data.stage)) {
+    errors.push({
+      file: relative(designPath),
+      line: 1,
+      rule: 'stage-invalid',
+      message: `stage must be one of: draft, full (found "${data.stage}").`
+    });
+  }
+
+  const effectiveMode = resolveMode(requestedMode, data, artifact.found ? artifact.value : '');
+
   requireToken('provenance.source');
   requireToken('provenance.captured_at');
   requireToken('provenance.method');
@@ -511,27 +330,28 @@ function validateDesign(designPath, rootDir, errors, warnings) {
       });
     }
   }
-  if (!isPlainObject(data.shadows)) {
-    warnings.push({
-      file: relative(designPath),
-      line: 1,
-      rule: 'shadows-missing',
-      message: 'No shadows map. Elevation must then be justified by surface polarity in DESIGN.md.'
-    });
-  }
-  if (!isPlainObject(data.components)) {
-    warnings.push({
-      file: relative(designPath),
-      line: 1,
-      rule: 'components-missing',
-      message: 'No components map. Component tokens keep the language reusable.'
-    });
+  if (effectiveMode === 'full') {
+    if (!isPlainObject(data.shadows)) {
+      warnings.push({
+        file: relative(designPath),
+        line: 1,
+        rule: 'shadows-missing',
+        message: 'No shadows map. Elevation must then be justified by surface polarity in DESIGN.md.'
+      });
+    }
+    if (!isPlainObject(data.components)) {
+      warnings.push({
+        file: relative(designPath),
+        line: 1,
+        rule: 'components-missing',
+        message: 'No components map. Component tokens keep the language reusable.'
+      });
+    }
   }
 
   const varMap = expectedVars(data);
-  tokens.count = varMap.size;
 
-  // Every {a.b} reference must resolve to a scalar token.
+  // Every {a.b} reference must resolve.
   const resolveRefs = (matches, lineFor) => {
     for (const match of matches) {
       const tokenPath = match.tokenPath;
@@ -543,7 +363,7 @@ function validateDesign(designPath, rootDir, errors, warnings) {
           rule: 'broken-token-ref',
           message: `Reference {${tokenPath}} does not resolve in the frontmatter.`
         });
-      } else if (isPlainObject(result.value) && !/^typography\.[^.]+$/.test(tokenPath)) {
+      } else if (isPlainObject(result.value) && !/^(?:typography|motion)\.[^.]+$/.test(tokenPath)) {
         errors.push({
           file: relative(designPath),
           line: lineFor(match),
@@ -556,17 +376,22 @@ function validateDesign(designPath, rootDir, errors, warnings) {
 
   resolveRefs(refsIn(maskedBody), (match) => lineAt(body, match.index));
 
-  if (isPlainObject(data.components)) {
-    const componentValues = [];
-    for (const [name, props] of Object.entries(data.components)) {
-      collectStringValues(props, `components.${name}`, componentValues);
-    }
-    for (const entry of componentValues) {
+  // Validate token refs inside typography, colors, components, etc.
+  for (const mapName of ['colors', 'typography', 'rounded', 'spacing', 'shadows', 'components']) {
+    if (!isPlainObject(data[mapName])) continue;
+    const values = [];
+    collectStringValues(data[mapName], mapName, values);
+    for (const entry of values) {
       resolveRefs(refsIn(entry.value), () => 1);
     }
   }
 
-  // Required sections.
+  // WCAG 2.2 AA contrast validation on frontmatter color pairs.
+  const contrast = evaluateContrast(data, relative(designPath));
+  errors.push(...contrast.errors);
+  warnings.push(...contrast.warnings);
+
+  // Required sections (honoring mode and `omitted` list).
   const headings = [];
   const headingPattern = /^##\s+(.+?)\s*$/gm;
   let heading;
@@ -580,13 +405,21 @@ function validateDesign(designPath, rootDir, errors, warnings) {
     });
   }
   const present = new Set(headings.map((entry) => entry.normalized));
-  for (const section of REQUIRED_SECTIONS) {
-    if (!present.has(normalizeHeading(section))) {
+  const omitted = new Set(
+    (Array.isArray(data.omitted) ? data.omitted : [])
+      .map((item) => normalizeHeading(item))
+      .filter((item) => !NON_OMITTABLE_SECTIONS.has(item))
+  );
+
+  const requiredSections = effectiveMode === 'draft' ? DRAFT_REQUIRED_SECTIONS : FULL_REQUIRED_SECTIONS;
+  for (const section of requiredSections) {
+    const normalized = normalizeHeading(section);
+    if (!present.has(normalized) && !omitted.has(normalized)) {
       errors.push({
         file: relative(designPath),
         line: 1,
         rule: 'section-missing',
-        message: `Missing required section: ## ${section}`
+        message: `Missing required section (${effectiveMode} mode): ## ${section}`
       });
     }
   }
@@ -595,9 +428,7 @@ function validateDesign(designPath, rootDir, errors, warnings) {
   if (gaps) {
     const next = headings.find((entry) => entry.index > gaps.index);
     const sectionBody = body.slice(gaps.end, next ? next.index : body.length);
-    const stripped = sectionBody
-      .replace(/<!--[\s\S]*?-->/g, '')
-      .trim();
+    const stripped = sectionBody.replace(/<!--[\s\S]*?-->/g, '').trim();
     if (stripped === '') {
       errors.push({
         file: relative(designPath),
@@ -624,7 +455,7 @@ function validateDesign(designPath, rootDir, errors, warnings) {
       file: relative(designPath),
       line: 1,
       rule: 'tokens-css-missing',
-      message: 'tokens.css must sit next to DESIGN.md and mirror the frontmatter.'
+      message: 'tokens.css missing next to DESIGN.md. Run scripts/sync-design.mjs.'
     });
   } else {
     const cssText = fs.readFileSync(tokensPath, 'utf8');
@@ -636,11 +467,15 @@ function validateDesign(designPath, rootDir, errors, warnings) {
           file: relative(tokensPath),
           line: 1,
           rule: 'token-missing',
-          message: `Missing ${name} (from ${expected.tokenPath}).`
+          message: `Missing ${name} (from ${expected.tokenPath}). Run scripts/sync-design.mjs.`
         });
         continue;
       }
-      if (normalizeValue(actual.value) === normalizeValue(expected.value)) continue;
+      const actualNorm = normalizeValue(actual.value);
+      const matchesResolved = actualNorm === normalizeValue(expected.value);
+      const matchesCssExpr = actualNorm === normalizeValue(expected.cssValue);
+      if (matchesResolved || matchesCssExpr) continue;
+
       const entry = {
         file: relative(tokensPath),
         line: lineAt(cssText, actual.index),
@@ -656,7 +491,7 @@ function validateDesign(designPath, rootDir, errors, warnings) {
       }
     }
     for (const [name, actual] of cssVars) {
-      if (!/^--(color|radius|space|shadow|type)-/.test(name)) continue;
+      if (!/^--(font|color|radius|space|shadow|type|motion)-/.test(name)) continue;
       if (varMap.has(name)) continue;
       warnings.push({
         file: relative(tokensPath),
@@ -674,7 +509,7 @@ function validateDesign(designPath, rootDir, errors, warnings) {
       file: relative(designPath),
       line: 1,
       rule: 'system-html-missing',
-      message: 'system.html must exist and render the token catalog.'
+      message: 'system.html missing. Run scripts/sync-design.mjs to generate it.'
     });
   } else {
     const system = fs.readFileSync(systemPath, 'utf8');
@@ -704,23 +539,17 @@ function validateDesign(designPath, rootDir, errors, warnings) {
         });
       }
     }
-    for (const specimen of OPTIONAL_SPECIMENS) {
-      if (!system.includes(`data-specimen="${specimen}"`)) {
-        warnings.push({
-          file: relative(systemPath),
-          line: 1,
-          rule: 'specimen-optional',
-          message: `system.html has no data-specimen="${specimen}" block.`
-        });
+    if (effectiveMode === 'full' && artifact.value !== 'component') {
+      for (const specimen of OPTIONAL_FULL_SPECIMENS) {
+        if (!system.includes(`data-specimen="${specimen}"`)) {
+          warnings.push({
+            file: relative(systemPath),
+            line: 1,
+            rule: 'specimen-optional',
+            message: `system.html has no data-specimen="${specimen}" block.`
+          });
+        }
       }
-    }
-    if (system.includes('data-specimen="elevation"') && !isPlainObject(data.shadows)) {
-      warnings.push({
-        file: relative(systemPath),
-        line: 1,
-        rule: 'elevation-without-shadows',
-        message: 'Elevation specimen exists but DESIGN.md declares no shadows.'
-      });
     }
     if (artifact.found && artifact.value !== 'analysis') {
       const siblings = fs.readdirSync(directory).filter((name) => name.endsWith('.html') && name !== 'system.html');
@@ -751,7 +580,7 @@ function validateDesign(designPath, rootDir, errors, warnings) {
     scanInlineStyles(html, relative(htmlPath), 'error', errors, warnings);
   }
 
-  return { directory, tokens: tokens.count, artifact: artifact.found ? artifact.value : '' };
+  return { directory, tokens: varMap.size, artifact: artifact.found ? artifact.value : '', mode: effectiveMode };
 }
 
 function main() {
@@ -766,6 +595,7 @@ function main() {
   const warnings = [];
   const files = walkDesignFiles(designDir);
   let tokenCount = 0;
+  const modes = new Set();
 
   if (files.length === 0) {
     errors.push({
@@ -777,8 +607,9 @@ function main() {
   }
 
   for (const file of files) {
-    const result = validateDesign(file, designDir, errors, warnings);
+    const result = validateDesign(file, designDir, options.mode, errors, warnings);
     tokenCount += result.tokens;
+    modes.add(result.mode);
   }
 
   if (options.strict) {
@@ -790,6 +621,7 @@ function main() {
   const report = {
     type: 'design-check',
     ok: errors.length === 0,
+    mode: options.mode === 'auto' ? ([...modes].join('+') || 'auto') : options.mode,
     designDir,
     summary: {
       designFiles: files.length,
@@ -805,4 +637,6 @@ function main() {
   process.exitCode = errors.length === 0 ? 0 : 1;
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  main();
+}

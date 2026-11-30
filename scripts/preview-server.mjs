@@ -17,6 +17,7 @@ import path from 'node:path';
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const HEARTBEAT_MS = 15 * 1000;
+const BUILD_CACHE_TTL_MS = 500;
 
 const MIME_TYPES = new Map(Object.entries({
   '.html': 'text/html; charset=utf-8',
@@ -57,8 +58,21 @@ function hashText(text) {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
-function computeBuildId() {
-  return hashText(snapshot());
+let cachedBuildId = '';
+let cachedBuildAt = 0;
+
+function refreshBuildId() {
+  lastSnapshot = snapshot();
+  cachedBuildId = hashText(lastSnapshot);
+  cachedBuildAt = Date.now();
+  return cachedBuildId;
+}
+
+function getBuildId() {
+  if (cachedBuildId && Date.now() - cachedBuildAt < BUILD_CACHE_TTL_MS) {
+    return cachedBuildId;
+  }
+  return refreshBuildId();
 }
 
 function fail(message) {
@@ -110,6 +124,7 @@ const DISPLAY_HOST = HOST === '0.0.0.0' || HOST === '::' ? 'localhost' : HOST;
 
 fs.mkdirSync(DESIGN_DIR, { recursive: true });
 fs.mkdirSync(STATE_DIR, { recursive: true });
+const DESIGN_DIR_REAL = fs.realpathSync(DESIGN_DIR);
 
 /** @type {Set<import('node:http').ServerResponse>} */
 const sseClients = new Set();
@@ -309,7 +324,7 @@ function renderGroup(group, entries) {
     </div>
   </div>
   <a class="frame" href="${href}" aria-label="Open ${escapeHtml(label)} in this tab">
-    <iframe src="${href}" title="${escapeHtml(label)}" loading="lazy"></iframe>
+    <iframe src="${href}?embed=1" title="${escapeHtml(label)}" loading="lazy"></iframe>
   </a>
 </article>`;
   }).join('\n');
@@ -590,6 +605,7 @@ function reloadSnippet(buildId) {
   return "<script>/* show-me-the-design live reload */"
     + `window.__SMTD_BUILD__=${JSON.stringify(buildId)};`
     + "(function(){"
+    + "if(window.self!==window.top)return;"
     + "var reloadTimer=0;"
     + "function saveScroll(){try{sessionStorage.setItem('smtd-scroll:'+location.pathname,String(window.scrollY));}catch(error){}}"
     + "function requestReload(){if(reloadTimer)return;reloadTimer=setTimeout(function(){saveScroll();location.reload();},300);}"
@@ -598,6 +614,38 @@ function reloadSnippet(buildId) {
     + "source.addEventListener('hello',function(event){if(event.data&&event.data!==window.__SMTD_BUILD__)requestReload();});"
     + "source.addEventListener('reload',requestReload);"
     + "})();</script>";
+}
+
+function renderMarkdownPage(relativePath, markdownText, buildId) {
+  const rawHref = '/' + encodeRelPath(relativePath) + '?raw=1';
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(relativePath)} — Show Me The Design</title>
+<style>
+:root { color-scheme: light dark; --bg: #faf9f7; --fg: #1b1b1a; --muted: #6b6a66; --line: #e3e1dc; --surface: #ffffff; --accent: #2457ff; }
+@media (prefers-color-scheme: dark) { :root { --bg: #101010; --fg: #f2f1ee; --muted: #9a998f; --line: #2a2a28; --surface: #171716; --accent: #8ea8ff; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.6 ui-sans-serif, system-ui, -apple-system, sans-serif; }
+header { position: sticky; top: 0; display: flex; gap: 12px; align-items: center; justify-content: space-between; padding: 12px 20px; background: var(--bg); border-bottom: 1px solid var(--line); }
+header a { color: var(--accent); text-decoration: none; font-size: 13px; }
+header .file { color: var(--muted); font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+main { max-width: 880px; margin: 24px auto 64px; padding: 0 20px; }
+pre { margin: 0; padding: 20px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; white-space: pre-wrap; word-break: break-word; font: 13px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; }
+</style>
+</head>
+<body>
+<header>
+  <a href="/">← Gallery</a>
+  <span class="file">${escapeHtml(relativePath)}</span>
+  <a href="${rawHref}">Raw</a>
+</header>
+<main><pre>${escapeHtml(markdownText)}</pre></main>
+</body>
+</html>`;
+  return injectReload(html, buildId);
 }
 
 function injectReload(html, buildId) {
@@ -611,7 +659,7 @@ function injectReload(html, buildId) {
 }
 
 function serveGallery(response, request) {
-  const body = Buffer.from(renderGallery(computeBuildId()), 'utf8');
+  const body = Buffer.from(renderGallery(getBuildId()), 'utf8');
   response.writeHead(200, {
     'Content-Type': 'text/html; charset=utf-8',
     'Content-Length': body.length,
@@ -627,7 +675,7 @@ function serveHealth(response, request) {
     designDir: DESIGN_DIR,
     pid: process.pid,
     ready: counts.views > 0,
-    build: computeBuildId(),
+    build: refreshBuildId(),
     ...counts
   }) + '\n', 'utf8');
   response.writeHead(200, {
@@ -673,16 +721,33 @@ async function serveStatic(parsedUrl, request, response) {
   }
   if (!stat.isFile()) return sendText(response, 404, 'Not found');
 
+  let realTarget;
+  try {
+    realTarget = await fsp.realpath(target);
+  } catch {
+    return sendText(response, 404, 'Not found');
+  }
+  if (!isWithin(realTarget, DESIGN_DIR_REAL)) return sendText(response, 403, 'Forbidden');
+
   const extension = path.extname(target).toLowerCase();
-  const contentType = MIME_TYPES.get(extension) ?? 'application/octet-stream';
+  let contentType = MIME_TYPES.get(extension) ?? 'application/octet-stream';
   let body;
   try {
     body = await fsp.readFile(target);
   } catch {
     return sendText(response, 500, 'Read failed');
   }
-  if (contentType.startsWith('text/html')) {
-    body = Buffer.from(injectReload(body.toString('utf8'), computeBuildId()), 'utf8');
+
+  const isEmbed = parsedUrl.searchParams.get('embed') === '1';
+  const wantsRaw = parsedUrl.searchParams.get('raw') === '1';
+  const acceptsHtml = String(request.headers.accept ?? '').includes('text/html');
+
+  if (extension === '.md' && !wantsRaw && acceptsHtml) {
+    const relPosix = path.relative(DESIGN_DIR, target).split(path.sep).join('/');
+    body = Buffer.from(renderMarkdownPage(relPosix, body.toString('utf8'), getBuildId()), 'utf8');
+    contentType = 'text/html; charset=utf-8';
+  } else if (contentType.startsWith('text/html') && !isEmbed) {
+    body = Buffer.from(injectReload(body.toString('utf8'), getBuildId()), 'utf8');
   }
 
   response.writeHead(200, {
@@ -701,7 +766,7 @@ function handleReloadStream(request, response) {
     'X-Accel-Buffering': 'no'
   });
   response.write('retry: 1000\n\n');
-  response.write(`event: hello\ndata: ${computeBuildId()}\n\n`);
+  response.write(`event: hello\ndata: ${getBuildId()}\n\n`);
   sseClients.add(response);
 
   const heartbeat = setInterval(() => {
@@ -762,9 +827,10 @@ function snapshot() {
 }
 
 function scheduleReload() {
+  cachedBuildAt = 0;
   clearTimeout(reloadTimer);
   reloadTimer = setTimeout(() => {
-    lastSnapshot = snapshot();
+    refreshBuildId();
     broadcastReload();
   }, 120);
   reloadTimer.unref?.();
@@ -778,12 +844,14 @@ function onFileChange(filename) {
 
 function startPolling() {
   if (pollTimer || shuttingDown) return;
-  lastSnapshot = snapshot();
+  refreshBuildId();
   pollTimer = setInterval(() => {
     if (shuttingDown) return;
     const nextSnapshot = snapshot();
     if (nextSnapshot !== lastSnapshot) {
       lastSnapshot = nextSnapshot;
+      cachedBuildId = hashText(lastSnapshot);
+      cachedBuildAt = Date.now();
       broadcastReload();
     }
   }, 1000);
@@ -791,7 +859,7 @@ function startPolling() {
 }
 
 function startWatching() {
-  lastSnapshot = snapshot();
+  refreshBuildId();
   try {
     watcher = fs.watch(DESIGN_DIR, { recursive: true }, (_event, filename) => onFileChange(filename));
     watcher.on('error', () => {

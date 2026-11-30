@@ -222,3 +222,46 @@ test('start-preview reuses a healthy server and replaces a stale state file', as
   assert.notEqual(third.url, 'http://127.0.0.1:1/');
   assert.equal(third.ready, true);
 });
+
+test('gallery embeds suppress SSE inside iframes and render markdown cleanly for browsers', async (t) => {
+  const workspace = makeWorkspace();
+  const { child, started } = startServer(workspace);
+  t.after(async () => {
+    await stopServer(child);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  });
+
+  const info = await started;
+  const gallery = await (await fetch(info.url)).text();
+  assert.match(gallery, /<iframe src="\/brandbar\/option-a\/index\.html\?embed=1"/);
+
+  // Embedded HTML must NOT receive live-reload SSE script (prevents HTTP/1.1 connection starvation).
+  const embedded = await (await fetch(new URL('/brandbar/option-a/index.html?embed=1', info.url))).text();
+  assert.doesNotMatch(embedded, /EventSource\('\/__reload'\)/);
+
+  // Standalone HTML receives live-reload guarded against nested frames.
+  const standalone = await (await fetch(new URL('/brandbar/option-a/index.html', info.url))).text();
+  assert.match(standalone, /if\(window\.self!==window\.top\)return;/);
+  assert.match(standalone, /EventSource\('\/__reload'\)/);
+
+  // Markdown: HTML reader for browsers, raw text/plain for raw query or non-HTML clients.
+  const mdBrowser = await fetch(new URL('/brandbar/option-a/DESIGN.md', info.url), {
+    headers: { Accept: 'text/html' }
+  });
+  assert.match(mdBrowser.headers.get('content-type') ?? '', /text\/html/);
+  assert.match(await mdBrowser.text(), /← Gallery/);
+
+  const mdRaw = await fetch(new URL('/brandbar/option-a/DESIGN.md?raw=1', info.url), {
+    headers: { Accept: 'text/html' }
+  });
+  assert.match(mdRaw.headers.get('content-type') ?? '', /text\/plain/);
+  assert.equal(await mdRaw.text(), '# Brandbar A\n');
+
+  // Symlink pointing outside the workspace must be rejected with 403.
+  const outsideFile = path.join(os.tmpdir(), `smtd-outside-${process.pid}.txt`);
+  fs.writeFileSync(outsideFile, 'secret');
+  t.after(() => fs.rmSync(outsideFile, { force: true }));
+  fs.symlinkSync(outsideFile, path.join(workspace, 'escape.txt'));
+  const escaped = await fetch(new URL('/escape.txt', info.url));
+  assert.equal(escaped.status, 403);
+});
